@@ -181,6 +181,8 @@ func NewNotificationSender(conf *config.Notification, opts ...NotificationSender
 type notificationOpt struct {
 	RpcGetUsername bool
 	SendMessage    *bool
+	// NSP: зөвхөн онлайн төхөөрөмж рүү (хадгалахгүй, илгээгчийн бусад төхөөрөмж рүү sync хийхгүй).
+	NspOnlineOnly bool
 }
 
 type NotificationOptions func(*notificationOpt)
@@ -190,6 +192,14 @@ func WithRpcGetUserName() NotificationOptions {
 		opt.RpcGetUsername = true
 	}
 }
+// WithNspOnlineOnly — NSP: бүлгийн «хэн уншсан» мэдэгдэлд. Түүхэнд хадгалахгүй, push/уншаагүй тоо
+// нэмэхгүй, зөвхөн хүлээн авагч онлайн бол websocket-ээр очно.
+func WithNspOnlineOnly() NotificationOptions {
+	return func(opt *notificationOpt) {
+		opt.NspOnlineOnly = true
+	}
+}
+
 func WithSendMessage(sendMessage *bool) NotificationOptions {
 	return func(opt *notificationOpt) {
 		opt.SendMessage = sendMessage
@@ -238,8 +248,16 @@ func (s *NotificationSender) send(ctx context.Context, sendID, recvID string, co
 	if sendID == recvID && contentType == constant.HasReadReceipt {
 		optionsConfig.ReliabilityLevel = constant.UnreliableNotification
 	}
+	if notificationOpt.NspOnlineOnly {
+		optionsConfig.ReliabilityLevel = constant.UnreliableNotification
+		optionsConfig.IsSendMsg = false
+		optionsConfig.OfflinePush.Enable = false
+	}
 	options := config.GetOptionsByNotification(optionsConfig, notificationOpt.SendMessage)
 	s.SetOptionsByContentType(ctx, options, contentType)
+	if notificationOpt.NspOnlineOnly {
+		options[constant.IsSenderSync] = false
+	}
 	msg.Options = options
 	// fill Notification OfflinePush by config
 	offlineInfo.Title = optionsConfig.OfflinePush.Title

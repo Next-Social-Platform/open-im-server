@@ -103,6 +103,7 @@ func newGinRouter(ctx context.Context, client discovery.SvcDiscoveryRegistry, co
 		return nil, err
 	}
 	ls := &lastSeenApi{rdb: rdb}
+	gr := &groupReadApi{rdb: rdb, msgClient: msg.NewMsgClient(msgConn), groupClient: group.NewGroupClient(groupConn)}
 	m := NewMessageApi(msg.NewMsgClient(msgConn), rpcli.NewUserClient(userConn), config.Share.IMAdminUserID)
 	userRouterGroup := r.Group("/user")
 	{
@@ -240,6 +241,9 @@ func newGinRouter(ctx context.Context, client discovery.SvcDiscoveryRegistry, co
 		msgGroup.POST("/send_business_notification", m.SendBusinessNotification)
 		msgGroup.POST("/pull_msg_by_seq", m.PullMsgBySeqs)
 		msgGroup.POST("/revoke_msg", m.RevokeMsg)
+		// NSP: бүлэг чатын «хэн уншсан» (nsp_group_read.go)
+		msgGroup.POST("/nsp/get_group_read_counts", gr.GetGroupReadCounts)
+		msgGroup.POST("/nsp/get_group_msg_readers", gr.GetGroupMsgReaders)
 		msgGroup.POST("/mark_msgs_as_read", m.MarkMsgsAsRead)
 		msgGroup.POST("/mark_conversation_as_read", m.MarkConversationAsRead)
 		msgGroup.POST("/get_conversations_has_read_and_max_seq", m.GetConversationsHasReadAndMaxSeq)

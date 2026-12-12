@@ -175,6 +175,10 @@ func (m *msgServer) MarkConversationAsRead(ctx context.Context, req *msg.MarkCon
 			if err != nil {
 				return nil, err
 			}
+			if conversation.ConversationType == constant.ReadGroupChatType {
+				// NSP: илгээгчдэд «хэн уншсан» realtime мэдэгдэл (nsp_group_read.go)
+				m.nspOnGroupRead(ctx, req.ConversationID, req.UserID, hasReadSeq, req.HasReadSeq)
+			}
 			hasReadSeq = req.HasReadSeq
 		}
 		m.sendMarkAsReadNotification(ctx, req.ConversationID, constant.SingleChatType, req.UserID,
