@@ -21,7 +21,8 @@ import (
 
 // NSP: бүлэг чатын «хэн уншсан» — тоолох/жагсаах endpoint-ууд. Realtime хэсэг: internal/rpc/msg/nsp_group_read.go.
 //
-// Зөвхөн мессежийн илгээгч өөрөө өөрийн мессежийн уншилтыг харна (эхний ээлж).
+// Уншсан гишүүдийг бүлгийн бүх гишүүн, УНШААГҮЙ гишүүдийг зөвхөн мессежийн илгээгч ба бүлгийн
+// эзэмшигч/админ харна (canSeeUnread=false бол unreadUserIDs үргэлж хоосон). Тоо (counts) зөвхөн өөрийн мессежид.
 // «Уншсан» = гишүүний бүлэг дэх уншсан байрлал (hasReadSeq) >= мессежийн seq. Тусдаа хүснэгт хадгалахгүй:
 // гишүүдийн уншсан байрлалыг Redis-ээс нэг pipeline-аар уншина, байхгүй бол msg RPC (Mongo) руу буцна.
 // Мессеж илгээгдсэний дараа нэгдсэн гишүүн тоологдохгүй.
@@ -29,7 +30,7 @@ import (
 // POST /msg/nsp/get_group_read_counts  {"conversationID":"sg_…","seqs":[1,2]}
 //   → {"memberCount":7,"counts":{"1":3,"2":0}}   // зөвхөн дуудагчийн өөрийн мессежүүд
 // POST /msg/nsp/get_group_msg_readers  {"conversationID":"sg_…","seq":12}
-//   → {"readUserIDs":["u1"],"unreadUserIDs":["u2"]}
+//   → {"readUserIDs":["u1"],"unreadUserIDs":["u2"],"canSeeUnread":true}
 //
 // Бүлэг NSP_GROUP_READ_RECEIPT_MAX_MEMBERS-ээс (анхдагч 200, 0=унтраалттай) их гишүүнтэй бол
 // ErrNoPermission буцаана — апп функцээ нууна.
@@ -81,12 +82,13 @@ type getGroupMsgReadersReq struct {
 type getGroupMsgReadersResp struct {
 	ReadUserIDs   []string `json:"readUserIDs"`
 	UnreadUserIDs []string `json:"unreadUserIDs"`
+	CanSeeUnread  bool     `json:"canSeeUnread"`
 }
 
-// nspGroupReadCtx — дуудагчийн өөрийн мессежүүд, гишүүд, тэдний уншсан байрлал.
+// nspGroupReadCtx — асуусан мессежүүд, гишүүд, тэдний уншсан байрлал.
 type nspGroupReadCtx struct {
 	members  []*sdkws.GroupMemberFullInfo
-	msgs     map[int64]*sdkws.MsgData // зөвхөн дуудагчийн илгээсэн
+	msgs     map[int64]*sdkws.MsgData // дуудагчид харагддаг, устгагдаагүй, системийн мэдэгдэл биш
 	readSeqs map[string]int64
 }
 
@@ -135,26 +137,24 @@ func (a *groupReadApi) load(ctx context.Context, conversationID string, seqs []i
 	if err != nil {
 		return nil, err
 	}
-	own := make(map[int64]*sdkws.MsgData)
+	msgs := make(map[int64]*sdkws.MsgData)
 	if pull := seqResp.Msgs[conversationID]; pull != nil {
 		for _, m := range pull.Msgs {
-			if m != nil && m.SendID == opUserID && m.Status != constant.MsgDeleted {
-				own[m.Seq] = m
+			if m != nil && m.ContentType < constant.NotificationBegin && m.Status != constant.MsgDeleted {
+				msgs[m.Seq] = m
 			}
 		}
 	}
 
 	userIDs := make([]string, 0, len(membersResp.Members))
 	for _, mem := range membersResp.Members {
-		if mem.UserID != opUserID {
-			userIDs = append(userIDs, mem.UserID)
-		}
+		userIDs = append(userIDs, mem.UserID)
 	}
 	readSeqs, err := a.getReadSeqs(ctx, conversationID, userIDs)
 	if err != nil {
 		return nil, err
 	}
-	return &nspGroupReadCtx{members: membersResp.Members, msgs: own, readSeqs: readSeqs}, nil
+	return &nspGroupReadCtx{members: membersResp.Members, msgs: msgs, readSeqs: readSeqs}, nil
 }
 
 // getReadSeqs — Redis-ээс (rockscache: hash "value") нэг pipeline-аар; олдоогүйг msg RPC-ээр.
@@ -233,6 +233,9 @@ func (a *groupReadApi) GetGroupReadCounts(c *gin.Context) {
 	opUserID := mcontext.GetOpUserID(c)
 	counts := make(map[int64]int32, len(data.msgs))
 	for seq, m := range data.msgs {
+		if m.SendID != opUserID {
+			continue
+		}
 		var n int32
 		for _, mem := range data.members {
 			if mem.UserID == opUserID || !joinedBefore(mem, m) {
@@ -260,20 +263,32 @@ func (a *groupReadApi) GetGroupMsgReaders(c *gin.Context) {
 	}
 	m := data.msgs[req.Seq]
 	if m == nil {
-		apiresp.GinError(c, errs.ErrNoPermission.WrapMsg("not your message"))
+		// ErrNoPermission биш: апп түүнийг «энэ бүлэгт функц унтраалттай» гэж ойлгоно.
+		apiresp.GinError(c, errs.ErrRecordNotFound.WrapMsg("message not found"))
 		return
 	}
-	opUserID := mcontext.GetOpUserID(c)
-	resp := &getGroupMsgReadersResp{ReadUserIDs: []string{}, UnreadUserIDs: []string{}}
-	for _, mem := range data.members {
-		if mem.UserID == opUserID || !joinedBefore(mem, m) {
+	apiresp.GinSuccess(c, splitReaders(data.members, data.readSeqs, m, mcontext.GetOpUserID(c)))
+}
+
+// splitReaders — мессежийг уншсан/уншаагүй гишүүд. Илгээгч өөрөө аль ч жагсаалтад орохгүй; дуудагч
+// мессежийг харж байгаа тул уншсанд тооцогдоно. Уншаагүйг зөвхөн илгээгч, бүлгийн эзэмшигч/админд буцаана.
+func splitReaders(members []*sdkws.GroupMemberFullInfo, readSeqs map[string]int64, m *sdkws.MsgData, opUserID string) *getGroupMsgReadersResp {
+	resp := &getGroupMsgReadersResp{ReadUserIDs: []string{}, UnreadUserIDs: []string{}, CanSeeUnread: m.SendID == opUserID}
+	for _, mem := range members {
+		if mem.UserID == opUserID && mem.RoleLevel >= constant.GroupAdmin {
+			resp.CanSeeUnread = true
+		}
+		if mem.UserID == m.SendID || !joinedBefore(mem, m) {
 			continue
 		}
-		if data.readSeqs[mem.UserID] >= req.Seq {
+		if mem.UserID == opUserID || readSeqs[mem.UserID] >= m.Seq {
 			resp.ReadUserIDs = append(resp.ReadUserIDs, mem.UserID)
 		} else {
 			resp.UnreadUserIDs = append(resp.UnreadUserIDs, mem.UserID)
 		}
 	}
-	apiresp.GinSuccess(c, resp)
+	if !resp.CanSeeUnread {
+		resp.UnreadUserIDs = []string{}
+	}
+	return resp
 }
